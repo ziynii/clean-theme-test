@@ -2752,7 +2752,7 @@ if(OUTER_ROOM||FRAME_CHAT)style.textContent+=`
 /* HeaderCore: chat header may now live in the outer room document. */
 header[data-sentry-element="HeaderCore"]:has(>nav>[data-testid="chat-header-profile"]){
  position:relative!important;background:#FFFFFF!important;background-image:none!important;
- border-bottom:1px solid var(--cc-stroke)!important;box-shadow:none!important;color:var(--cc-text)!important;
+ border-bottom:0.5px solid #EEEEEE!important;box-shadow:none!important;color:var(--cc-text)!important;
 }
 header[data-sentry-element="HeaderCore"]:has(>nav>[data-testid="chat-header-profile"]) > nav{
  position:relative!important;background:transparent!important;margin-left:0!important;margin-right:0!important;
