@@ -2748,6 +2748,39 @@ body.cc-frame-chat-root [data-testid="bottom-panel-slot"] button[aria-label="Fre
 /* Old time spans are removed by enhanceDates; don't show one during hydration. */
 body.cc-frame-chat-root .cc-meta > .cc-meta-time{display:none!important;}
 `;
+if(OUTER_ROOM||FRAME_CHAT)style.textContent+=`
+/* HeaderCore: chat header may now live in the outer room document. */
+header[data-sentry-element="HeaderCore"]:has(>nav>[data-testid="chat-header-profile"]){
+ position:relative!important;background:#FFFFFF!important;background-image:none!important;
+ border-bottom:1px solid var(--cc-stroke)!important;box-shadow:none!important;color:var(--cc-text)!important;
+}
+header[data-sentry-element="HeaderCore"]:has(>nav>[data-testid="chat-header-profile"]) > nav{
+ position:relative!important;background:transparent!important;margin-left:0!important;margin-right:0!important;
+}
+header[data-sentry-element="HeaderCore"] > nav > [data-testid="chat-header-profile"]{
+ position:absolute!important;left:50%!important;right:auto!important;top:50%!important;
+ transform:translate(-50%,-50%)!important;margin:0!important;flex:none!important;
+ width:max-content!important;max-width:calc(100% - 140px)!important;min-width:0!important;
+ justify-content:center!important;text-align:center!important;z-index:1!important;
+}
+header[data-sentry-element="HeaderCore"] > nav > [data-testid="chat-header-profile"] > span{
+ color:var(--cc-text)!important;-webkit-text-fill-color:var(--cc-text)!important;
+ text-align:center!important;min-width:0!important;overflow:hidden!important;text-overflow:ellipsis!important;white-space:nowrap!important;
+}
+header[data-sentry-element="HeaderCore"] > nav > div:has(>button[aria-label="Open chat menu"]){
+ position:static!important;margin-left:auto!important;background:transparent!important;z-index:2!important;
+}
+header[data-sentry-element="HeaderCore"] > nav > div > div:has(>[data-testid="chat-header-model"]),
+header[data-sentry-element="HeaderCore"] [data-testid="chat-header-model"],
+header[data-sentry-element="HeaderCore"] > nav > div > div.z-40.flex.flex-col-reverse.items-end{display:none!important;}
+header[data-sentry-element="HeaderCore"] > nav > button[aria-label="Go back"],
+header[data-sentry-element="HeaderCore"] > nav > div > button[aria-label="Open chat menu"]{
+ position:relative!important;inset:auto!important;transform:none!important;z-index:2!important;
+}
+header[data-sentry-element="HeaderCore"] :is(button[aria-label="Go back"],button[aria-label="Open chat menu"]) svg{
+ color:var(--cc-text)!important;-webkit-text-fill-color:var(--cc-text)!important;
+}
+`;
 if(OUTER_ROOM)style.textContent+=`
 /* Parent fallback controls remain visible until the real scene confirms
    that its own floating buttons exist. The old :has selector otherwise
@@ -3208,17 +3241,53 @@ function onSendKey(event){
 let previousHeaderElement=null;
 let previousHeaderText='';
 let appliedHeaderText='';
+let fixedHeaderCharacterName='';
+let fixedHeaderRoomKey='';
 function enhanceHeader(){
  const header=document.querySelector(':is([data-sentry-component="ChatRoomReadyView"],.cc-frame-chat-root) [data-testid="chat-header-profile"] span');
  if(!header)return;
- const characterBody=document.querySelector(':is([data-sentry-component="ChatRoomReadyView"],.cc-frame-chat-root) [data-sentry-component="LeftTextContent"]');
- if(!characterBody)return;
- const avatarName=characterBody.querySelector('button img[alt]')?.getAttribute('alt')?.trim()||'';
- const displayedName=characterBody.querySelector('.cc-meta-name')?.textContent?.trim()||
-  characterBody.querySelector('.caption1')?.textContent?.trim()||(FRAME_CHAT?frameName(characterBody):'')||'';
+
+ // Keep one registered character name fixed for the current room.
+ // Temporary/generated mob speakers have no real profile image, so they can never replace it.
+ const roomKey=FRAME_CHAT?ccStableRoomKey:outerStableRoomKey();
+ if(roomKey){
+  if(fixedHeaderRoomKey&&fixedHeaderRoomKey!==roomKey){
+   fixedHeaderCharacterName='';
+   previousHeaderElement=null;
+   previousHeaderText='';
+   appliedHeaderText='';
+  }
+  fixedHeaderRoomKey=roomKey;
+ }
+
  const validName=name=>Boolean(name&&!/^#[0-9a-f]{3,8}$/i.test(name)&&name!=='­');
- const name=[avatarName,displayedName].find(validName);
+
+ if(!fixedHeaderCharacterName){
+  const characterBodies=document.querySelectorAll(
+   ':is([data-sentry-component="ChatRoomReadyView"],.cc-frame-chat-root) [data-sentry-component="LeftTextContent"]'
+  );
+
+  for(const body of characterBodies){
+   const image=body.querySelector(':scope > button img[alt], button img[alt]');
+   if(!image)continue;
+
+   const hasRegisteredProfile=Boolean(
+    (image.getAttribute('src')||'').trim()||
+    (image.getAttribute('srcset')||'').trim()||
+    (image.currentSrc||'').trim()
+   );
+   const avatarName=image.getAttribute('alt')?.trim()||'';
+
+   if(hasRegisteredProfile&&validName(avatarName)){
+    fixedHeaderCharacterName=avatarName;
+    break;
+   }
+  }
+ }
+
+ const name=fixedHeaderCharacterName;
  if(!name)return;
+
  if(header!==previousHeaderElement){
   previousHeaderElement=header;
   previousHeaderText=header.textContent||'';
@@ -3236,6 +3305,8 @@ function restoreHeader(){
   previousHeaderElement.textContent=previousHeaderText;
  }
  previousHeaderElement=null;
+ fixedHeaderCharacterName='';
+ fixedHeaderRoomKey='';
 }
 function enhanceLetters(){
  const bodies=document.querySelectorAll('[data-sentry-component="RightTextContent"],[data-sentry-component="LeftTextContent"]');
