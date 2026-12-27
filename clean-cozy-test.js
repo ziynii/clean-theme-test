@@ -96,8 +96,7 @@ function ccResolveUserName(body){
 }
 function ccReadMenuUserProfileName(){
  const names=new Set();
- // Match the exact existing DOM: <button><span>대화 프로필</span>
- // <span><span>지연</span><svg>...</svg></span></button>.
+ 
  for(const label of document.querySelectorAll(CC_USER_PROFILE_BUTTON+' > span:first-child, button > span.body2.font-medium:first-child')){
   if(label.textContent.trim()!=='대화 프로필')continue;
   const button=label.parentElement;
