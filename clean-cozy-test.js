@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Clean Cozy Integrated Tools
 // @namespace    zeta-clean-cozy-integrated
-// @version      88.2-integrated
+// @version      88.4-integrated
 // @description  Clean Cozy 테마 + 우측 도구 폴더 + 드래그 도구모음 + ZETAKIT 응답검토 퀵바 플로팅 어댑터 통합본
 // @match        https://zeta-ai.io/*
 // @match        https://*.zeta-ai.io/*
@@ -15,7 +15,7 @@
 (()=>{
 'use strict';
 const ID='zeta-clean-cozy-v41';
-const VERSION=69;
+const VERSION=71;
 const PALETTES={"gray":{"ko":"그레이","bg":"#F7F7F8","user":"#F1F1F3","accent":"#A7ABB1","strong":"#4B5057","soft":"#EEEFF1","hover":"#E3E5E8","stroke":"#E1E3E6","icon":"#737780","scroll":"#C8CBD0","alt":"#FAFAFB"},"pink":{"ko":"연핑크","bg":"#FCF8FA","user":"#F8EDF1","accent":"#D8B7C5","strong":"#8D6576","soft":"#F7EDF2","hover":"#F0E1E8","stroke":"#EEDFE5","icon":"#9B7B88","scroll":"#DFC9D2","alt":"#FFFBFC"},"yellow":{"ko":"연노랑","bg":"#FCFBF5","user":"#F9F4E3","accent":"#D8C89A","strong":"#8B7951","soft":"#F7F3E5","hover":"#F0EAD7","stroke":"#EBE5D1","icon":"#98855D","scroll":"#DDD4B6","alt":"#FFFEF9"},"blue":{"ko":"연파랑","bg":"#F7FAFD","user":"#ECF3FA","accent":"#B3CDE3","strong":"#587B9B","soft":"#EDF4FA","hover":"#E1EDF7","stroke":"#DDE9F2","icon":"#7895AE","scroll":"#C8D9E8","alt":"#FBFDFF"},"green":{"ko":"연두","bg":"#F8FBF7","user":"#EFF6EA","accent":"#BED3B2","strong":"#6B8961","soft":"#F0F7EC","hover":"#E4EFE0","stroke":"#DFEADD","icon":"#81997B","scroll":"#CDDCC7","alt":"#FBFDFB"},"purple":{"ko":"연보라","bg":"#FAF8FD","user":"#F2EDFA","accent":"#C9B9E1","strong":"#7E6A9C","soft":"#F3EEFA","hover":"#EAE2F5","stroke":"#E7E0EF","icon":"#9485AB","scroll":"#D7CBE5","alt":"#FDFBFF"}};
 const chosen=window.__ccNextPalette;
 try{delete window.__ccNextPalette;}catch(e){}
@@ -25,7 +25,10 @@ const accentRgb=[1,3,5].map(i=>parseInt(palette.accent.slice(i,i+2),16)).join(',
 const FRAME_CHAT=location.hostname==='frame.pingpong.ai';
 // Parent and scene are separate documents. Keep the original parent styles,
 // but never render chat-only floating controls in the outer room host.
-const OUTER_ROOM=!FRAME_CHAT && /^\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?rooms\/[^/]+/.test(location.pathname);
+function ccIsOuterRoom(){
+ return !FRAME_CHAT&&/^\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?rooms\/[^/]+/.test(location.pathname);
+}
+const OUTER_ROOM=ccIsOuterRoom();
 
 // The outer Zeta page owns the stable /rooms/<id> route.
 // The iframe's #run value is temporary and may change after reload.
@@ -38,7 +41,8 @@ function outerStableRoomKey(){
  return match?'/rooms/'+match[1]:location.pathname;
 }
 
-// V88.1: Read only the currently displayed chat-profile menu value.
+// V88.4: Prefer the native user row's name label and avatar alt.
+// The current profile menu and per-room name store are fallbacks.
 // Store one display name per stable room on Zeta's outer origin.
 // The scene never auto-opens menus or reads Zeta APIs/framework state.
 const CC_USER_PROFILE_STORE='zeta-clean-cozy-user-profile-v1:';
@@ -54,26 +58,70 @@ function ccValidUserProfileName(value){
  const name=value.trim();
  return name&&name.length<=120&&!/[\r\n]/.test(name)?name:'';
 }
+function ccNativeUserLabel(body){
+ if(!body?.matches('[data-sentry-component="RightTextContent"]'))return null;
+ // Verified native markup: row > user stack > name strip > span.caption1.
+ // Read the label even if the theme hid it with CSS.
+ const direct=body.querySelector(':scope > .flex.min-w-0.flex-col.items-end.gap-1 > .flex.min-w-0.flex-row.items-center.gap-1 > span.caption1');
+ if(direct)return direct;
+ for(const label of body.querySelectorAll('span.caption1')){
+  if(!label.closest('[data-sentry-component="ChatBubbleContainer"],.cc-meta,[role="log"] .chat'))return label;
+ }
+ return null;
+}
+function ccNativeUserName(body){
+ if(!body?.matches('[data-sentry-component="RightTextContent"]'))return '';
+ const label=ccValidUserProfileName(ccNativeUserLabel(body)?.textContent);
+ const avatar=body.querySelector(':scope > button img[alt]');
+ const alt=ccValidUserProfileName(avatar?.getAttribute('alt'));
+ // Only the adjacent native name label or the user's own avatar, never a
+ // picture or arbitrary short text inside the message.
+ const meaningful=name=>name&&!/^(?:유저|user|profile(?: image| picture)?|avatar|프로필(?: 사진| 이미지)?|오전|오후|\d{1,2}:\d{2}|today|\d+ days? ago)$/i.test(name);
+ return meaningful(label)?label:meaningful(alt)?alt:'';
+}
+function ccReadNativeRoomUserName(){
+ const names=new Set();
+ const selector=FRAME_CHAT?'[role="log"] [data-sentry-component="RightTextContent"]':'[data-sentry-component="RightTextContent"]';
+ for(const body of document.querySelectorAll(selector)){
+  const name=ccNativeUserName(body);
+  if(name)names.add(name);
+  if(names.size>1)return ''; // Different native names: do not guess the current profile.
+ }
+ return names.size===1?[...names][0]:'';
+}
+function ccResolveUserName(body){
+ const nativeName=ccNativeUserName(body);
+ const saved=FRAME_CHAT?ccFrameUserProfileName:(ccIsOuterRoom()?ccReadSavedUserProfile(outerStableRoomKey()):'');
+ return nativeName||saved||'유저';
+}
 function ccReadMenuUserProfileName(){
  const names=new Set();
  // Match the exact existing DOM: <button><span>대화 프로필</span>
  // <span><span>지연</span><svg>...</svg></span></button>.
- for(const label of document.querySelectorAll(CC_USER_PROFILE_BUTTON+' > span:first-child')){
+ for(const label of document.querySelectorAll(CC_USER_PROFILE_BUTTON+' > span:first-child, button > span.body2.font-medium:first-child')){
   if(label.textContent.trim()!=='대화 프로필')continue;
   const button=label.parentElement;
   if(!button||button.closest('[role="log"],[hidden],[aria-hidden="true"]')||!button.getClientRects().length)continue;
   const value=label.nextElementSibling;
   if(!value?.matches('span'))continue;
-  const name=ccValidUserProfileName(value.querySelector(':scope > span')?.textContent);
+  const name=ccValidUserProfileName(value.querySelector(':scope > span')?.textContent||value.textContent);
   if(name)names.add(name);
  }
  // Do not guess when simultaneously displayed menu copies disagree.
  return names.size===1?[...names][0]:'';
 }
 function ccUserProfileTextMutation(record){
- return record.type==='characterData'&&!!record.target.parentElement?.closest(
-  CC_USER_PROFILE_BUTTON+', [data-sentry-component="PlotCharacter"], header [data-testid="chat-header-profile"]'
- );
+ if(record.type!=='characterData')return false;
+ const node=record.target.parentElement;
+ if(!node)return false;
+ if(node.closest('header [data-testid="chat-header-profile"]'))return true;
+ if(node.closest('span.caption1')&&node.closest('[data-sentry-component="RightTextContent"]'))return true;
+ const button=node.closest('button');
+ return button?.firstElementChild?.matches('span')&&button.firstElementChild.textContent.trim()==='대화 프로필';
+}
+function ccSpeakerImageMutation(record){
+ return record.type==='attributes'&&['src','srcset','alt'].includes(record.attributeName)&&
+  !!record.target.matches('img')&&!!record.target.closest('[data-sentry-component="LeftTextContent"],[data-sentry-component="RightTextContent"]');
 }
 function ccReadSavedUserProfile(room){
  if(!room||FRAME_CHAT)return '';
@@ -104,8 +152,13 @@ function ccReportObservedUserProfile(){
  }
 }
 function ccObserveUserProfile(){
- if(!FRAME_CHAT&&!OUTER_ROOM)return;
- const name=ccReadMenuUserProfileName();
+ if(!FRAME_CHAT&&!ccIsOuterRoom())return;
+ const menuName=ccReadMenuUserProfileName();
+ const saved=FRAME_CHAT?ccFrameUserProfileName:ccReadSavedUserProfile(outerStableRoomKey());
+ // A consistently named native chat is sufficient to seed an unsaved room.
+ // Do not overwrite an existing menu-derived profile just because history
+ // was virtualized to an older speaker name.
+ const name=menuName||((!saved||/^(?:유저|user)$/i.test(saved))?ccReadNativeRoomUserName():'');
  if(!name)return;
  if(FRAME_CHAT){
   if(name!==ccFrameUserProfileName){
@@ -304,7 +357,7 @@ function announceFrameControls(force=false){
  ccPostToOuter({type:'clean-cozy-frame-controls-ready-v163',settings:ccSettingsSnapshot});
 }
 function onCozyFrameReady(event){
- if(!OUTER_ROOM||event.origin!=='https://frame.pingpong.ai')return;
+ if(!ccIsOuterRoom()||event.origin!=='https://frame.pingpong.ai')return;
  const scene=document.querySelector('iframe[title="scene"][src^="https://frame.pingpong.ai/"]');
  if(!scene||event.source!==scene.contentWindow)return;
  const data=event.data;
@@ -341,6 +394,7 @@ function onCozyFrameReady(event){
   if(data.payload?.room===room&&name){
    ccSaveRegisteredCharacter(room,name);
    ccSendRegisteredCharacter(room);
+   enhanceHeader();
    schedule();
   }
   return;
@@ -367,9 +421,9 @@ function onCozyFrameReady(event){
   return;
  }
 }
-if(OUTER_ROOM)window.addEventListener('message',onCozyFrameReady);
+if(!FRAME_CHAT)window.addEventListener('message',onCozyFrameReady);
 function sendToCozyScene(type, payload){
- if(!OUTER_ROOM)return false;
+ if(!ccIsOuterRoom())return false;
  const frame=document.querySelector('iframe[title="scene"][src^="https://frame.pingpong.ai/"]');
  if(!frame?.contentWindow)return false;
  try{frame.contentWindow.postMessage({type:'cc-private-ui-v164',command:type,payload},'https://frame.pingpong.ai');return true;}catch(e){return false;}
@@ -621,13 +675,12 @@ function frameNameLabel(body){
  return null;
 }
 function frameName(body){
- if(body.matches('[data-sentry-component="RightTextContent"]')&&ccFrameUserProfileName)return ccFrameUserProfileName;
+ if(body.matches('[data-sentry-component="RightTextContent"]'))return ccResolveUserName(body);
  const label=frameNameLabel(body);
  if(label)return label.textContent.trim();
  const image=body.querySelector(':scope > button img[alt]');
  const avatar=image?.getAttribute('alt')?.trim();
  if(avatar&&avatar.length<30)return avatar;
- if(body.matches('[data-sentry-component="RightTextContent"]'))return '유저';
  return document.querySelector('[data-testid="chat-header-profile"]')?.textContent?.trim().slice(0,28)||'캐릭터';
 }
 
@@ -3380,10 +3433,10 @@ function onSendClick(event){
 function onSendKey(event){
  if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.target.matches?.('[data-testid="composer-input-box"] textarea'))captureSend();
 }
-/* V88.2: Header shows the first character in the registered plot list,
-   never the first currently-rendered dialogue speaker. Read rendered DOM only.
-   Store authority on the outer Zeta origin, keyed by stable chat room. */
-const CC_REGISTERED_CHARACTER_STORE='zeta-clean-cozy-registered-character-v1:';
+/* V88.3: Header shows the first identifiable registered speaker in the loaded
+   chat rows, never the latest speaker or a temporary mob. Lock it per room
+   and relay only that display name to the outer Zeta header. */
+const CC_REGISTERED_CHARACTER_STORE='zeta-clean-cozy-first-chat-character-v1:';
 const ccRegisteredCharacterCache=new Map();
 let ccFrameRegisteredCharacter='';
 let ccPendingRegisteredCharacter='';
@@ -3399,18 +3452,29 @@ function ccValidRegisteredCharacterName(value){
  return name&&!/^#[0-9a-f]{3,8}$/i.test(name)&&name!=='­'?name:'';
 }
 function ccReadRegisteredCharacter(){
- const names=new Set();
- // The existing PlotProfile theme targets these registered character cards.
- // Use the first card in each visible list; never skip #1 and choose #2.
- for(const profile of document.querySelectorAll('[data-sentry-component="PlotProfile"]')){
-  if(profile.closest('[hidden],[aria-hidden="true"]')||!profile.getClientRects().length)continue;
-  const first=profile.querySelector('[data-sentry-component="PlotCharacter"]');
-  if(!first)continue;
-  const name=ccValidRegisteredCharacterName(first.querySelector(':scope > div.heading2')?.textContent);
-  if(!name)return '';
-  names.add(name);
+ const selector=FRAME_CHAT?'[role="log"] [data-sentry-component="LeftTextContent"]':'[data-sentry-component="LeftTextContent"]';
+ for(const row of document.querySelectorAll(selector)){
+  // A real profile avatar identifies a registered character, not an incidental
+  // message attachment or a generated mob with a generic empty avatar.
+  const direct=row.querySelector(':scope > button img[src], :scope > button img[srcset]');
+  const candidates=direct?[direct]:[...row.querySelectorAll('button img[alt], button img[src], button img[srcset]')];
+  for(const image of candidates){
+   if(image.closest('[data-sentry-component="ChatBubbleContainer"]'))continue;
+   const hasRealImage=(image.getAttribute('src')||'').trim()||
+    (image.getAttribute('srcset')||'').trim()||(image.currentSrc||'').trim();
+   if(!hasRealImage)continue;
+   const names=[
+    image.getAttribute('alt'),
+    row.querySelector('.caption1')?.textContent,
+    FRAME_CHAT?frameNameLabel(row)?.textContent:''
+   ];
+   for(const value of names){
+    const name=ccValidRegisteredCharacterName(value);
+    if(name&&!/^(?:zeta|profile(?: image| picture)?|avatar|프로필(?: 사진| 이미지)?|캐릭터)$/i.test(name)&&!/^(?:오전|오후|\d{1,2}:\d{2}|today|\d+ days? ago)/i.test(name))return name;
+   }
+  }
  }
- return names.size===1?[...names][0]:'';
+ return '';
 }
 function ccReadSavedRegisteredCharacter(room){
  if(!room||FRAME_CHAT)return '';
@@ -3422,7 +3486,8 @@ function ccReadSavedRegisteredCharacter(room){
 }
 function ccSaveRegisteredCharacter(room,name){
  name=ccValidRegisteredCharacterName(name);
- if(FRAME_CHAT||!room||!name||ccReadSavedRegisteredCharacter(room)===name)return false;
+ // First successful value wins for this room, including across reloads.
+ if(FRAME_CHAT||!room||!name||ccReadSavedRegisteredCharacter(room))return false;
  ccRegisteredCharacterCache.set(room,name);
  try{localStorage.setItem(CC_REGISTERED_CHARACTER_STORE+room,name);}catch(e){}
  return true;
@@ -3439,22 +3504,23 @@ function ccReportRegisteredCharacter(){
  }
 }
 function ccObserveRegisteredCharacter(){
- if(!FRAME_CHAT&&!OUTER_ROOM)return;
- // Only read a profile in the room document (not a separately opened plot page).
- if(!FRAME_CHAT&&!/^\/rooms\/[^/?#]+$/.test(outerStableRoomKey()))return;
- const name=ccReadRegisteredCharacter();
- if(!name)return;
+ if(!FRAME_CHAT&&!ccIsOuterRoom())return;
  if(FRAME_CHAT){
-  if(name!==ccFrameRegisteredCharacter){
-   ccFrameRegisteredCharacter=name;
-   ccPendingRegisteredCharacter=name;
-   ccReportedRegisteredRoom='';
-   ccReportedRegisteredName='';
+  if(!ccFrameRegisteredCharacter){
+   const name=ccReadRegisteredCharacter();
+   if(name){
+    ccFrameRegisteredCharacter=name;
+    ccPendingRegisteredCharacter=name;
+    ccReportedRegisteredRoom='';
+    ccReportedRegisteredName='';
+   }
   }
   ccReportRegisteredCharacter();
  }else{
   const room=outerStableRoomKey();
-  if(ccSaveRegisteredCharacter(room,name))ccSendRegisteredCharacter(room);
+  if(ccReadSavedRegisteredCharacter(room))return;
+  const name=ccReadRegisteredCharacter();
+  if(name&&ccSaveRegisteredCharacter(room,name))ccSendRegisteredCharacter(room);
  }
 }
 function ccRegisteredCharacterRoomChanged(previous,next){
@@ -3472,8 +3538,10 @@ function ccRegisteredCharacterRoomChanged(previous,next){
 function ccReceiveRegisteredCharacter(payload){
  if(!payload||payload.room!==ccStableRoomKey)return;
  const name=ccValidRegisteredCharacterName(payload.name);
- if(ccPendingRegisteredCharacter&&name!==ccPendingRegisteredCharacter)return;
- if(name===ccPendingRegisteredCharacter){
+ // A nonempty parent value is canonical, even if the currently loaded
+ // chat initially exposed a different speaker after a reload.
+ if(!name&&ccPendingRegisteredCharacter)return;
+ if(name){
   ccPendingRegisteredCharacter='';
   ccReportedRegisteredName='';
   ccReportedRegisteredRoom='';
@@ -3484,7 +3552,10 @@ function ccReceiveRegisteredCharacter(payload){
  }
 }
 function enhanceHeader(){
- if(!FRAME_CHAT&&!OUTER_ROOM)return;
+ if(!FRAME_CHAT&&!ccIsOuterRoom()){
+  restoreHeader();
+  return;
+ }
  ccObserveRegisteredCharacter();
  const roomKey=FRAME_CHAT?ccStableRoomKey:outerStableRoomKey();
  if(!FRAME_CHAT&&!/^\/rooms\/[^/?#]+$/.test(roomKey)){
@@ -3914,7 +3985,7 @@ function enhanceDates(){
     meta=document.createElement('div');meta.className='cc-meta';
     const nameNode=document.createElement('span');nameNode.className='cc-meta-name';nameNode.textContent=name;
     meta.appendChild(nameNode);bubble.prepend(meta);
-    const nativeName=frameNameLabel(body);
+    const nativeName=body.matches('[data-sentry-component="RightTextContent"]')?ccNativeUserLabel(body):frameNameLabel(body);
     if(nativeName){nativeName.classList.add('cc-name-hidden');ccRememberMarked(nativeName);}
    }
   }
@@ -3956,10 +4027,19 @@ function enhance(){
   if(!bubble)continue;
   const existingMeta=bubble.querySelector(':scope>.cc-meta');
   if(existingMeta){
-   if(FRAME_CHAT&&body.matches('[data-sentry-component="RightTextContent"]')){
-    const name=ccFrameUserProfileName||body.querySelector('.caption1')?.textContent?.trim()||frameName(body);
-    const nameNode=existingMeta.querySelector(':scope > .cc-meta-name');
-    if(name&&nameNode&&nameNode.textContent!==name)nameNode.textContent=name;
+   if(body.matches('[data-sentry-component="RightTextContent"]')){
+    const name=ccResolveUserName(body);
+    let nameNode=existingMeta.querySelector(':scope > .cc-meta-name');
+    if(!nameNode){
+     nameNode=document.createElement('span');nameNode.className='cc-meta-name';existingMeta.prepend(nameNode);
+    }
+    if(nameNode.textContent!==name)nameNode.textContent=name;
+    // React can hydrate the real name after the theme first created "유저".
+    // Hide only the actual native label, and never hide the chat body.
+    const nativeLabel=ccNativeUserLabel(body);
+    if(nativeLabel&&!nativeLabel.classList.contains('cc-name-hidden')){
+     nativeLabel.classList.add('cc-name-hidden');ccRememberMarked(nativeLabel);
+    }
    }
    ccEnsureTodayTag(existingMeta);
    updateMobPersonAvatar(body);
@@ -3970,9 +4050,9 @@ function enhance(){
   if(FRAME_CHAT&&pendingSend?.frameKnown&&Date.now()-pendingSend.created<30000&&!pendingSend.frameKnown.has(body)){
    frameCapturedTimes.set(body,pendingSend.time);pendingSend.frameKnown.add(body);
   }
-  const label=body.querySelector('.caption1')||(FRAME_CHAT?frameNameLabel(body):null);
-  const name=(FRAME_CHAT&&body.matches('[data-sentry-component="RightTextContent"]')?ccFrameUserProfileName:'')||
-   label?.textContent?.trim()||(FRAME_CHAT?frameName(body):'');
+  const isUser=body.matches('[data-sentry-component="RightTextContent"]');
+  const label=isUser?ccNativeUserLabel(body):(body.querySelector('.caption1')||(FRAME_CHAT?frameNameLabel(body):null));
+  const name=isUser?ccResolveUserName(body):(label?.textContent?.trim()||(FRAME_CHAT?frameName(body):''));
   if(!name)continue;
   const meta=document.createElement('div');meta.className='cc-meta';meta.setAttribute('aria-label','메시지 작성자');
   const nameSpan=document.createElement('span');nameSpan.className='cc-meta-name';nameSpan.textContent=name;meta.appendChild(nameSpan);
@@ -4200,6 +4280,7 @@ function ccCaptureNorm(value){
 function ccCaptureSpeakerName(body){
  if(!(body instanceof HTMLElement))return '';
  return ccCaptureNorm(
+  (body.matches('[data-sentry-component="RightTextContent"]')?ccResolveUserName(body):'')||
   body.querySelector('.cc-meta-name')?.textContent||
   body.querySelector('.caption1')?.textContent||
   (FRAME_CHAT?frameNameLabel(body)?.textContent:'')||
@@ -4929,7 +5010,7 @@ function makeControls(){
  document.addEventListener('pointerdown',onSettingsOutsidePointer,true);
  document.body.append(toggle,editShortcut,lineShortcut,settingsBackdrop,panel);applyOpts();updateActionAvailability();
 }
-function stop(){ccStopped=true;ccRuntimeStarted=false;ccDetachLogScrollRecovery();if(scheduleRaf){cancelAnimationFrame(scheduleRaf);scheduleRaf=0;scheduled=false;}for(const timer of ccStartupTimers)clearTimeout(timer);ccStartupTimers=[];hideThemeLoadingScreen();ccStopFrameReadyPoll();if(ccFrameCoreReadyTimer){clearTimeout(ccFrameCoreReadyTimer);ccFrameCoreReadyTimer=0;}if(ccCaptureMode)ccSetCaptureMode(false);else ccCaptureUnwrapAll();document.querySelector('.cc-frame-chat-root')?.classList.remove('cc-frame-chat-root');clearInlineDialogue();restoreHeader();lineEditPending=false;if(lineEditOpenTimer)clearTimeout(lineEditOpenTimer);if(dateRefreshTimer)clearInterval(dateRefreshTimer);if(turnSaveTimer){clearTimeout(turnSaveTimer);turnSaveTimer=0;if(FRAME_CHAT)syncTurnStoreToOuter();}if(ccActionAvailabilityTimer)clearTimeout(ccActionAvailabilityTimer);document.removeEventListener('click',onSendClick,true);document.removeEventListener('keydown',onSendKey,true);document.removeEventListener('pointerdown',onSettingsOutsidePointer,true);if(OUTER_ROOM)window.removeEventListener('message',onCozyFrameReady);if(FRAME_CHAT)window.removeEventListener('message',receiveCozyUIMessage);document.documentElement.classList.remove('cc-inner-controls-ready');ccBootstrapObserver?.disconnect();ccBootstrapObserver=null;observer?.disconnect();toggle?.remove();editShortcut?.remove();lineShortcut?.remove();settingsBackdrop?.remove();panel?.remove();settingsSaveButton=null;ccClearSettingsSaveTimer();ccSettingsSavePending=null;helpBackdrop?.remove();helpDialog?.remove();helpBackdrop=null;helpDialog=null;actionButtons.clear();document.documentElement.classList.remove('cc-tools-ready');for(const [svg,old] of sendOriginals){
+function stop(){ccStopped=true;ccRuntimeStarted=false;ccDetachLogScrollRecovery();if(scheduleRaf){cancelAnimationFrame(scheduleRaf);scheduleRaf=0;scheduled=false;}for(const timer of ccStartupTimers)clearTimeout(timer);ccStartupTimers=[];hideThemeLoadingScreen();ccStopFrameReadyPoll();if(ccFrameCoreReadyTimer){clearTimeout(ccFrameCoreReadyTimer);ccFrameCoreReadyTimer=0;}if(ccCaptureMode)ccSetCaptureMode(false);else ccCaptureUnwrapAll();document.querySelector('.cc-frame-chat-root')?.classList.remove('cc-frame-chat-root');clearInlineDialogue();restoreHeader();lineEditPending=false;if(lineEditOpenTimer)clearTimeout(lineEditOpenTimer);if(dateRefreshTimer)clearInterval(dateRefreshTimer);if(turnSaveTimer){clearTimeout(turnSaveTimer);turnSaveTimer=0;if(FRAME_CHAT)syncTurnStoreToOuter();}if(ccActionAvailabilityTimer)clearTimeout(ccActionAvailabilityTimer);document.removeEventListener('click',onSendClick,true);document.removeEventListener('keydown',onSendKey,true);document.removeEventListener('pointerdown',onSettingsOutsidePointer,true);if(!FRAME_CHAT)window.removeEventListener('message',onCozyFrameReady);if(FRAME_CHAT)window.removeEventListener('message',receiveCozyUIMessage);document.documentElement.classList.remove('cc-inner-controls-ready');ccBootstrapObserver?.disconnect();ccBootstrapObserver=null;observer?.disconnect();toggle?.remove();editShortcut?.remove();lineShortcut?.remove();settingsBackdrop?.remove();panel?.remove();settingsSaveButton=null;ccClearSettingsSaveTimer();ccSettingsSavePending=null;helpBackdrop?.remove();helpDialog?.remove();helpBackdrop=null;helpDialog=null;actionButtons.clear();document.documentElement.classList.remove('cc-tools-ready');for(const [svg,old] of sendOriginals){
   if(!svg.isConnected)continue;
   svg.innerHTML=old.html;
   if(old.viewBox===null)svg.removeAttribute('viewBox');else svg.setAttribute('viewBox',old.viewBox);
@@ -4973,6 +5054,7 @@ function ccRunScrollRecovery(){
  if(!style.isConnected)(document.head||document.documentElement).appendChild(style);
  markFrameChatRoot();
  enhance();
+ enhanceHeader();
  updateDialogueHighlight();
 }
 
@@ -5049,7 +5131,7 @@ function ccStartRuntimeOnce(){
 
   let needsSchedule=false;
   for(const record of records){
-   if(record.type==='childList'||ccUserProfileTextMutation(record)){
+   if(record.type==='childList'||ccUserProfileTextMutation(record)||ccSpeakerImageMutation(record)){
     needsSchedule=true;
     break;
    }
@@ -5065,7 +5147,7 @@ function ccStartRuntimeOnce(){
   subtree:true,
   attributes:true,
   characterData:true,
-  attributeFilter:['class'],
+  attributeFilter:['class','alt','src','srcset'],
   attributeOldValue:true
  });
 
