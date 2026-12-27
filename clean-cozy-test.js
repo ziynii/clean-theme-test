@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Clean Cozy Integrated Tools
 // @namespace    zeta-clean-cozy-integrated
-// @version      88.0-integrated
+// @version      88.2-integrated
 // @description  Clean Cozy 테마 + 우측 도구 폴더 + 드래그 도구모음 + ZETAKIT 응답검토 퀵바 플로팅 어댑터 통합본
 // @match        https://zeta-ai.io/*
 // @match        https://*.zeta-ai.io/*
@@ -15,7 +15,7 @@
 (()=>{
 'use strict';
 const ID='zeta-clean-cozy-v41';
-const VERSION=67;
+const VERSION=69;
 const PALETTES={"gray":{"ko":"그레이","bg":"#F7F7F8","user":"#F1F1F3","accent":"#A7ABB1","strong":"#4B5057","soft":"#EEEFF1","hover":"#E3E5E8","stroke":"#E1E3E6","icon":"#737780","scroll":"#C8CBD0","alt":"#FAFAFB"},"pink":{"ko":"연핑크","bg":"#FCF8FA","user":"#F8EDF1","accent":"#D8B7C5","strong":"#8D6576","soft":"#F7EDF2","hover":"#F0E1E8","stroke":"#EEDFE5","icon":"#9B7B88","scroll":"#DFC9D2","alt":"#FFFBFC"},"yellow":{"ko":"연노랑","bg":"#FCFBF5","user":"#F9F4E3","accent":"#D8C89A","strong":"#8B7951","soft":"#F7F3E5","hover":"#F0EAD7","stroke":"#EBE5D1","icon":"#98855D","scroll":"#DDD4B6","alt":"#FFFEF9"},"blue":{"ko":"연파랑","bg":"#F7FAFD","user":"#ECF3FA","accent":"#B3CDE3","strong":"#587B9B","soft":"#EDF4FA","hover":"#E1EDF7","stroke":"#DDE9F2","icon":"#7895AE","scroll":"#C8D9E8","alt":"#FBFDFF"},"green":{"ko":"연두","bg":"#F8FBF7","user":"#EFF6EA","accent":"#BED3B2","strong":"#6B8961","soft":"#F0F7EC","hover":"#E4EFE0","stroke":"#DFEADD","icon":"#81997B","scroll":"#CDDCC7","alt":"#FBFDFB"},"purple":{"ko":"연보라","bg":"#FAF8FD","user":"#F2EDFA","accent":"#C9B9E1","strong":"#7E6A9C","soft":"#F3EEFA","hover":"#EAE2F5","stroke":"#E7E0EF","icon":"#9485AB","scroll":"#D7CBE5","alt":"#FDFBFF"}};
 const chosen=window.__ccNextPalette;
 try{delete window.__ccNextPalette;}catch(e){}
@@ -37,6 +37,118 @@ function outerStableRoomKey(){
  const match=location.pathname.match(/\/rooms\/([^/?#]+)/);
  return match?'/rooms/'+match[1]:location.pathname;
 }
+
+// V88.1: Read only the currently displayed chat-profile menu value.
+// Store one display name per stable room on Zeta's outer origin.
+// The scene never auto-opens menus or reads Zeta APIs/framework state.
+const CC_USER_PROFILE_STORE='zeta-clean-cozy-user-profile-v1:';
+const CC_USER_PROFILE_BUTTON='button[data-sentry-source-file="LogRawButton.tsx"]';
+const ccUserProfileCache=new Map();
+let ccFrameUserProfileName='';
+let ccPendingUserProfileName='';
+let ccReportedUserProfileRoom='';
+let ccReportedUserProfileName='';
+
+function ccValidUserProfileName(value){
+ if(typeof value!=='string')return '';
+ const name=value.trim();
+ return name&&name.length<=120&&!/[\r\n]/.test(name)?name:'';
+}
+function ccReadMenuUserProfileName(){
+ const names=new Set();
+ // Match the exact existing DOM: <button><span>대화 프로필</span>
+ // <span><span>지연</span><svg>...</svg></span></button>.
+ for(const label of document.querySelectorAll(CC_USER_PROFILE_BUTTON+' > span:first-child')){
+  if(label.textContent.trim()!=='대화 프로필')continue;
+  const button=label.parentElement;
+  if(!button||button.closest('[role="log"],[hidden],[aria-hidden="true"]')||!button.getClientRects().length)continue;
+  const value=label.nextElementSibling;
+  if(!value?.matches('span'))continue;
+  const name=ccValidUserProfileName(value.querySelector(':scope > span')?.textContent);
+  if(name)names.add(name);
+ }
+ // Do not guess when simultaneously displayed menu copies disagree.
+ return names.size===1?[...names][0]:'';
+}
+function ccUserProfileTextMutation(record){
+ return record.type==='characterData'&&!!record.target.parentElement?.closest(
+  CC_USER_PROFILE_BUTTON+', [data-sentry-component="PlotCharacter"], header [data-testid="chat-header-profile"]'
+ );
+}
+function ccReadSavedUserProfile(room){
+ if(!room||FRAME_CHAT)return '';
+ if(ccUserProfileCache.has(room))return ccUserProfileCache.get(room);
+ let name='';
+ try{name=ccValidUserProfileName(localStorage.getItem(CC_USER_PROFILE_STORE+room));}catch(e){}
+ ccUserProfileCache.set(room,name);
+ return name;
+}
+function ccSaveUserProfile(room,name){
+ name=ccValidUserProfileName(name);
+ if(FRAME_CHAT||!room||!name)return false;
+ if(ccReadSavedUserProfile(room)===name)return false;
+ ccUserProfileCache.set(room,name);
+ try{localStorage.setItem(CC_USER_PROFILE_STORE+room,name);}catch(e){}
+ return true;
+}
+function ccSendCurrentUserProfile(room){
+ return sendToCozyScene('user-profile',{room,name:ccReadSavedUserProfile(room)});
+}
+function ccReportObservedUserProfile(){
+ // Never send a profile name until the verified parent has supplied the room.
+ if(!FRAME_CHAT||!ccStableRoomKey||!ccOuterOrigin||!ccPendingUserProfileName)return;
+ if(ccReportedUserProfileRoom===ccStableRoomKey&&ccReportedUserProfileName===ccPendingUserProfileName)return;
+ if(sendToCozyOuter('user-profile-observed',{room:ccStableRoomKey,name:ccPendingUserProfileName})){
+  ccReportedUserProfileRoom=ccStableRoomKey;
+  ccReportedUserProfileName=ccPendingUserProfileName;
+ }
+}
+function ccObserveUserProfile(){
+ if(!FRAME_CHAT&&!OUTER_ROOM)return;
+ const name=ccReadMenuUserProfileName();
+ if(!name)return;
+ if(FRAME_CHAT){
+  if(name!==ccFrameUserProfileName){
+   ccFrameUserProfileName=name;
+   ccPendingUserProfileName=name;
+   ccReportedUserProfileRoom='';
+   ccReportedUserProfileName='';
+  }
+  ccReportObservedUserProfile();
+ }else{
+  const room=outerStableRoomKey();
+  if(ccSaveUserProfile(room,name))ccSendCurrentUserProfile(room);
+ }
+}
+function ccUserProfileRoomChanged(previous,next){
+ if(!FRAME_CHAT||previous===next)return;
+ // Keep a profile observed before the very first room-key handshake only.
+ if(previous){
+  ccFrameUserProfileName='';
+  ccPendingUserProfileName='';
+  ccReportedUserProfileRoom='';
+  ccReportedUserProfileName='';
+ }
+ ccReportObservedUserProfile();
+ schedule();
+}
+function ccReceiveUserProfile(payload){
+ if(!payload||payload.room!==ccStableRoomKey)return;
+ const name=ccValidUserProfileName(payload.name);
+ // A freshly observed local menu value wins over the initial, possibly stale
+ // parent cache until the parent acknowledges the observed name.
+ if(ccPendingUserProfileName&&name!==ccPendingUserProfileName)return;
+ if(name===ccPendingUserProfileName){
+  ccPendingUserProfileName='';
+  ccReportedUserProfileName='';
+  ccReportedUserProfileRoom='';
+ }
+ if(ccFrameUserProfileName!==name){
+  ccFrameUserProfileName=name;
+  schedule();
+ }
+}
+
 
 // Cross-origin coordination between our own two userscript instances only.
 // No access to the other frame's DOM, Zeta data, or internal APIs.
@@ -205,9 +317,32 @@ function onCozyFrameReady(event){
   // Do not let the iframe's startup/default snapshot overwrite persisted choices.
   const room=outerStableRoomKey();
   sendToCozyScene('room-key',room);
+  ccObserveUserProfile();
+  ccSendCurrentUserProfile(room);
+  ccObserveRegisteredCharacter();
+  ccSendRegisteredCharacter(room);
   sendToCozyScene('turn-store',{room,turns:roomTurnRows(room)});
   sendToCozyScene('settings',ccSettingsSnapshot);
   document.documentElement.classList.add('cc-inner-controls-ready');
+  return;
+ }
+ if(data?.type==='cc-private-ui-v164'&&data.command==='user-profile-observed'){
+  const room=outerStableRoomKey();
+  const name=ccValidUserProfileName(data.payload?.name);
+  if(data.payload?.room===room&&name){
+   ccSaveUserProfile(room,name);
+   ccSendCurrentUserProfile(room);
+  }
+  return;
+ }
+ if(data?.type==='cc-private-ui-v164'&&data.command==='registered-character-observed'){
+  const room=outerStableRoomKey();
+  const name=ccValidRegisteredCharacterName(data.payload?.name);
+  if(data.payload?.room===room&&name){
+   ccSaveRegisteredCharacter(room,name);
+   ccSendRegisteredCharacter(room);
+   schedule();
+  }
   return;
  }
  if(data?.type==='cc-private-ui-v164'&&data.command==='turn-sync'){
@@ -256,12 +391,19 @@ function receiveCozyUIMessage(event){
   if(/^\/rooms\/[^/?#]+$/.test(next)){
    const changed=ccStableRoomKey!==next;
    const previous=turnRoomKey();
+   const previousProfileRoom=ccStableRoomKey;
    ccStableRoomKey=next;
+   ccUserProfileRoomChanged(previousProfileRoom,next);
+   ccRegisteredCharacterRoomChanged(previousProfileRoom,next);
    if(changed&&previous&&previous!==next)migrateTurnRoomKey(previous,next);
    if(changed)resetTurnRoom();
    enhanceDates();
    syncTurnStoreToOuter();
   }
+ }else if(data.command==='user-profile'){
+  ccReceiveUserProfile(data.payload);
+ }else if(data.command==='registered-character'){
+  ccReceiveRegisteredCharacter(data.payload);
  }else if(data.command==='turn-store'&&data.payload&&typeof data.payload==='object'){
   receiveOuterTurnStore(data.payload);
  }else if(data.command==='settings-save-failed'){
@@ -479,6 +621,7 @@ function frameNameLabel(body){
  return null;
 }
 function frameName(body){
+ if(body.matches('[data-sentry-component="RightTextContent"]')&&ccFrameUserProfileName)return ccFrameUserProfileName;
  const label=frameNameLabel(body);
  if(label)return label.textContent.trim();
  const image=body.querySelector(':scope > button img[alt]');
@@ -3237,64 +3380,131 @@ function onSendClick(event){
 function onSendKey(event){
  if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.target.matches?.('[data-testid="composer-input-box"] textarea'))captureSend();
 }
-/* V40: Present the actual character name in the room header, without editing the plot title. */
+/* V88.2: Header shows the first character in the registered plot list,
+   never the first currently-rendered dialogue speaker. Read rendered DOM only.
+   Store authority on the outer Zeta origin, keyed by stable chat room. */
+const CC_REGISTERED_CHARACTER_STORE='zeta-clean-cozy-registered-character-v1:';
+const ccRegisteredCharacterCache=new Map();
+let ccFrameRegisteredCharacter='';
+let ccPendingRegisteredCharacter='';
+let ccReportedRegisteredRoom='';
+let ccReportedRegisteredName='';
 let previousHeaderElement=null;
 let previousHeaderText='';
 let appliedHeaderText='';
-let fixedHeaderCharacterName='';
 let fixedHeaderRoomKey='';
-function enhanceHeader(){
- const header=document.querySelector(':is([data-sentry-component="ChatRoomReadyView"],.cc-frame-chat-root) [data-testid="chat-header-profile"] span');
- if(!header)return;
 
- // Keep one registered character name fixed for the current room.
- // Temporary/generated mob speakers have no real profile image, so they can never replace it.
- const roomKey=FRAME_CHAT?ccStableRoomKey:outerStableRoomKey();
- if(roomKey){
-  if(fixedHeaderRoomKey&&fixedHeaderRoomKey!==roomKey){
-   fixedHeaderCharacterName='';
-   previousHeaderElement=null;
-   previousHeaderText='';
-   appliedHeaderText='';
-  }
-  fixedHeaderRoomKey=roomKey;
+function ccValidRegisteredCharacterName(value){
+ const name=ccValidUserProfileName(value);
+ return name&&!/^#[0-9a-f]{3,8}$/i.test(name)&&name!=='­'?name:'';
+}
+function ccReadRegisteredCharacter(){
+ const names=new Set();
+ // The existing PlotProfile theme targets these registered character cards.
+ // Use the first card in each visible list; never skip #1 and choose #2.
+ for(const profile of document.querySelectorAll('[data-sentry-component="PlotProfile"]')){
+  if(profile.closest('[hidden],[aria-hidden="true"]')||!profile.getClientRects().length)continue;
+  const first=profile.querySelector('[data-sentry-component="PlotCharacter"]');
+  if(!first)continue;
+  const name=ccValidRegisteredCharacterName(first.querySelector(':scope > div.heading2')?.textContent);
+  if(!name)return '';
+  names.add(name);
  }
-
- const validName=name=>Boolean(name&&!/^#[0-9a-f]{3,8}$/i.test(name)&&name!=='­');
-
- if(!fixedHeaderCharacterName){
-  const characterBodies=document.querySelectorAll(
-   ':is([data-sentry-component="ChatRoomReadyView"],.cc-frame-chat-root) [data-sentry-component="LeftTextContent"]'
-  );
-
-  for(const body of characterBodies){
-   const image=body.querySelector(':scope > button img[alt], button img[alt]');
-   if(!image)continue;
-
-   const hasRegisteredProfile=Boolean(
-    (image.getAttribute('src')||'').trim()||
-    (image.getAttribute('srcset')||'').trim()||
-    (image.currentSrc||'').trim()
-   );
-   const avatarName=image.getAttribute('alt')?.trim()||'';
-
-   if(hasRegisteredProfile&&validName(avatarName)){
-    fixedHeaderCharacterName=avatarName;
-    break;
-   }
-  }
+ return names.size===1?[...names][0]:'';
+}
+function ccReadSavedRegisteredCharacter(room){
+ if(!room||FRAME_CHAT)return '';
+ if(ccRegisteredCharacterCache.has(room))return ccRegisteredCharacterCache.get(room);
+ let name='';
+ try{name=ccValidRegisteredCharacterName(localStorage.getItem(CC_REGISTERED_CHARACTER_STORE+room));}catch(e){}
+ ccRegisteredCharacterCache.set(room,name);
+ return name;
+}
+function ccSaveRegisteredCharacter(room,name){
+ name=ccValidRegisteredCharacterName(name);
+ if(FRAME_CHAT||!room||!name||ccReadSavedRegisteredCharacter(room)===name)return false;
+ ccRegisteredCharacterCache.set(room,name);
+ try{localStorage.setItem(CC_REGISTERED_CHARACTER_STORE+room,name);}catch(e){}
+ return true;
+}
+function ccSendRegisteredCharacter(room){
+ return sendToCozyScene('registered-character',{room,name:ccReadSavedRegisteredCharacter(room)});
+}
+function ccReportRegisteredCharacter(){
+ if(!FRAME_CHAT||!ccStableRoomKey||!ccOuterOrigin||!ccPendingRegisteredCharacter)return;
+ if(ccReportedRegisteredRoom===ccStableRoomKey&&ccReportedRegisteredName===ccPendingRegisteredCharacter)return;
+ if(sendToCozyOuter('registered-character-observed',{room:ccStableRoomKey,name:ccPendingRegisteredCharacter})){
+  ccReportedRegisteredRoom=ccStableRoomKey;
+  ccReportedRegisteredName=ccPendingRegisteredCharacter;
  }
-
- const name=fixedHeaderCharacterName;
+}
+function ccObserveRegisteredCharacter(){
+ if(!FRAME_CHAT&&!OUTER_ROOM)return;
+ // Only read a profile in the room document (not a separately opened plot page).
+ if(!FRAME_CHAT&&!/^\/rooms\/[^/?#]+$/.test(outerStableRoomKey()))return;
+ const name=ccReadRegisteredCharacter();
  if(!name)return;
-
+ if(FRAME_CHAT){
+  if(name!==ccFrameRegisteredCharacter){
+   ccFrameRegisteredCharacter=name;
+   ccPendingRegisteredCharacter=name;
+   ccReportedRegisteredRoom='';
+   ccReportedRegisteredName='';
+  }
+  ccReportRegisteredCharacter();
+ }else{
+  const room=outerStableRoomKey();
+  if(ccSaveRegisteredCharacter(room,name))ccSendRegisteredCharacter(room);
+ }
+}
+function ccRegisteredCharacterRoomChanged(previous,next){
+ if(!FRAME_CHAT||previous===next)return;
+ if(previous){
+  restoreHeader();
+  ccFrameRegisteredCharacter='';
+  ccPendingRegisteredCharacter='';
+  ccReportedRegisteredRoom='';
+  ccReportedRegisteredName='';
+ }
+ ccReportRegisteredCharacter();
+ schedule();
+}
+function ccReceiveRegisteredCharacter(payload){
+ if(!payload||payload.room!==ccStableRoomKey)return;
+ const name=ccValidRegisteredCharacterName(payload.name);
+ if(ccPendingRegisteredCharacter&&name!==ccPendingRegisteredCharacter)return;
+ if(name===ccPendingRegisteredCharacter){
+  ccPendingRegisteredCharacter='';
+  ccReportedRegisteredName='';
+  ccReportedRegisteredRoom='';
+ }
+ if(ccFrameRegisteredCharacter!==name){
+  ccFrameRegisteredCharacter=name;
+  schedule();
+ }
+}
+function enhanceHeader(){
+ if(!FRAME_CHAT&&!OUTER_ROOM)return;
+ ccObserveRegisteredCharacter();
+ const roomKey=FRAME_CHAT?ccStableRoomKey:outerStableRoomKey();
+ if(!FRAME_CHAT&&!/^\/rooms\/[^/?#]+$/.test(roomKey)){
+  restoreHeader();
+  return;
+ }
+ if(roomKey&&fixedHeaderRoomKey&&fixedHeaderRoomKey!==roomKey)restoreHeader();
+ if(roomKey)fixedHeaderRoomKey=roomKey;
+ // The current Zeta header lives in the outer room, while some versions
+ // also have a scene header. Update only the chat header's title span.
+ const header=document.querySelector('header [data-testid="chat-header-profile"] > span');
+ if(!header)return;
+ const name=FRAME_CHAT?ccFrameRegisteredCharacter:ccReadSavedRegisteredCharacter(roomKey);
+ if(!name)return;
  if(header!==previousHeaderElement){
   previousHeaderElement=header;
   previousHeaderText=header.textContent||'';
   appliedHeaderText='';
  }
  if(header.textContent!==name){
-  // Save React's newest header title when it changes outside our code.
   if(header.textContent!==appliedHeaderText)previousHeaderText=header.textContent||'';
   header.textContent=name;
  }
@@ -3305,7 +3515,8 @@ function restoreHeader(){
   previousHeaderElement.textContent=previousHeaderText;
  }
  previousHeaderElement=null;
- fixedHeaderCharacterName='';
+ previousHeaderText='';
+ appliedHeaderText='';
  fixedHeaderRoomKey='';
 }
 function enhanceLetters(){
@@ -3602,12 +3813,17 @@ function turnStampForBody(body){
  const found=turnForBody(body);
  return found?.time||(view?liveTurnTimes.get(view):'')||'';
 }
-function relativeDate(iso){
- const stamp=new Date(iso);
- if(!Number.isFinite(stamp.getTime()))return '';
- const now=new Date();
- const days=Math.round((Date.UTC(now.getFullYear(),now.getMonth(),now.getDate())-Date.UTC(stamp.getFullYear(),stamp.getMonth(),stamp.getDate()))/86400000);
- return days<0?'':days===0?'today':days===1?'1 day ago':days+' days ago';
+// The chat metadata label is purely visual; letter cards still keep real times.
+function ccEnsureTodayTag(meta){
+ const obsoleteClock=meta.querySelector(':scope > .cc-meta-time');
+ if(obsoleteClock)obsoleteClock.remove();
+ let tag=meta.querySelector(':scope > .cc-meta-date');
+ if(!tag){
+  tag=document.createElement('span');
+  tag.className='cc-meta-date';
+  meta.appendChild(tag);
+ }
+ if(tag.textContent!=='· today')tag.textContent='· today';
 }
 function nearestUserTurn(body){
  const index=rowIndex(body);
@@ -3726,26 +3942,26 @@ function enhanceDates(){
     if(key&&!turnPending.user){turnPending.user=recordUserTurn(body,stamp);turnPending.userView=view;}
    }
   }
-  const label=stamp?relativeDate(stamp):'';
-  // The chat name shows only relative day; absolute clock belongs to letter cards.
-  const obsoleteClock=meta.querySelector(':scope > .cc-meta-time');
-  if(obsoleteClock)obsoleteClock.remove();
-  let tag=meta.querySelector(':scope > .cc-meta-date');
-  if(label){
-   if(!tag){tag=document.createElement('span');tag.className='cc-meta-date';meta.appendChild(tag);}
-   if(tag.textContent!=='· '+label)tag.textContent='· '+label;
-  }else if(tag)tag.remove();
+  ccEnsureTodayTag(meta);
  }
  if(turnPending?.characterFound&&!FRAME_CHAT)turnPending=null;
  if(pendingSend&&Date.now()-pendingSend.created>60000)pendingSend=null;
 }
 
 function enhance(){
+ ccObserveUserProfile();
  const bodies=document.querySelectorAll('[data-sentry-component="LeftTextContent"],[data-sentry-component="RightTextContent"]');
  for(const body of bodies){
   const bubble=body.querySelector('[data-sentry-component="ChatBubbleContainer"]');
   if(!bubble)continue;
-  if(bubble.querySelector(':scope>.cc-meta')){
+  const existingMeta=bubble.querySelector(':scope>.cc-meta');
+  if(existingMeta){
+   if(FRAME_CHAT&&body.matches('[data-sentry-component="RightTextContent"]')){
+    const name=ccFrameUserProfileName||body.querySelector('.caption1')?.textContent?.trim()||frameName(body);
+    const nameNode=existingMeta.querySelector(':scope > .cc-meta-name');
+    if(name&&nameNode&&nameNode.textContent!==name)nameNode.textContent=name;
+   }
+   ccEnsureTodayTag(existingMeta);
    updateMobPersonAvatar(body);
    continue;
   }
@@ -3755,12 +3971,12 @@ function enhance(){
    frameCapturedTimes.set(body,pendingSend.time);pendingSend.frameKnown.add(body);
   }
   const label=body.querySelector('.caption1')||(FRAME_CHAT?frameNameLabel(body):null);
-  const name=label?.textContent?.trim()||(FRAME_CHAT?frameName(body):'');
+  const name=(FRAME_CHAT&&body.matches('[data-sentry-component="RightTextContent"]')?ccFrameUserProfileName:'')||
+   label?.textContent?.trim()||(FRAME_CHAT?frameName(body):'');
   if(!name)continue;
   const meta=document.createElement('div');meta.className='cc-meta';meta.setAttribute('aria-label','메시지 작성자');
   const nameSpan=document.createElement('span');nameSpan.className='cc-meta-name';nameSpan.textContent=name;meta.appendChild(nameSpan);
-  const time=getTime(body);
-  if(time){const timeSpan=document.createElement('span');timeSpan.className='cc-meta-time';timeSpan.textContent='· '+time;meta.appendChild(timeSpan);}
+  ccEnsureTodayTag(meta);
   bubble.insertBefore(meta,bubble.firstChild);
   if(label){label.classList.add('cc-name-hidden');ccRememberMarked(label);}
   updateMobPersonAvatar(body);
@@ -4067,6 +4283,7 @@ function ccCaptureAliases(name){
  return [...new Set(out)];
 }
 function ccCaptureCollectIdentities(turns){
+ if(FRAME_CHAT&&ccFrameUserProfileName)ccCaptureUserNames.add(ccFrameUserProfileName);
  for(const turn of turns){
   if(!ccCaptureAllowed.has(turn.key))continue;
   for(const body of turn.rows){
@@ -4832,7 +5049,7 @@ function ccStartRuntimeOnce(){
 
   let needsSchedule=false;
   for(const record of records){
-   if(record.type==='childList'){
+   if(record.type==='childList'||ccUserProfileTextMutation(record)){
     needsSchedule=true;
     break;
    }
@@ -4847,6 +5064,7 @@ function ccStartRuntimeOnce(){
   childList:true,
   subtree:true,
   attributes:true,
+  characterData:true,
   attributeFilter:['class'],
   attributeOldValue:true
  });
@@ -4859,7 +5077,6 @@ function ccStartRuntimeOnce(){
 
  dateRefreshTimer=setInterval(()=>{
   markFrameChatRoot();
-  if(document.querySelector('.cc-meta-date'))schedule();
  },60000);
 }
 
@@ -4876,11 +5093,13 @@ if(FRAME_CHAT){
  // Outer page: keep theme/site coordination, but never create chat floating controls.
  applyOpts();
  resetTurnRoom();
- observer=new MutationObserver(schedule);
- observer.observe(document.documentElement,{childList:true,subtree:true});
- dateRefreshTimer=setInterval(()=>{
-  if(document.querySelector('.cc-meta-date'))schedule();
- },60000);
+ ccObserveUserProfile();
+ enhanceHeader();
+ observer=new MutationObserver(records=>{
+  if(records.some(record=>record.type==='childList'||ccUserProfileTextMutation(record)))schedule();
+ });
+ observer.observe(document.documentElement,{childList:true,characterData:true,subtree:true});
+
 }
 
 window[KEY]={stop,version:VERSION,palette:chosenKey};
